@@ -12,9 +12,13 @@ import Notifications from "./pages/Notifications";
 import Profile from "./pages/Profile";
 import AdminDashboard from "./pages/AdminDashboard";
 import ProtectedRoute from "./components/ProtectedRoute";
+import PWAInstallPrompt from "./components/PWAInstallPrompt";
 
 function App() {
   return (
+  <>
+    <PWAInstallPrompt />
+
     <Routes>
       {/* Public pages */}
       <Route path="/" element={<Home />} />
@@ -90,7 +94,8 @@ function App() {
       {/* Unknown routes */}
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
-  );
+  </>
+);
 }
 
 export default App;

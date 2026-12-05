@@ -1,4 +1,3 @@
-
 import { useState } from "react";
 import { Link, NavLink } from "react-router-dom";
 import "../styles/navbar.css";
@@ -9,50 +8,33 @@ function Navbar() {
   const closeMenu = () => setMenuOpen(false);
 
   const navigationItems = [
-    { to: "/", label: "Home", icon: "⌂", end: true },
-    { to: "/dashboard", label: "Dashboard", icon: "▦" },
-    { to: "/register", label: "Register", icon: "＋" },
-    { to: "/login", label: "Citizen Login", icon: "♙" },
-    { to: "/admin/login", label: "Admin Portal", icon: "▣" },
-    { to: "/profile", label: "Citizen Profile", icon: "◎" },
+    { to: "/", label: "Home", end: true },
+    { to: "/dashboard", label: "Dashboard" },
+    { to: "/register", label: "Register" },
+    { to: "/login", label: "Citizen Login" },
+    { to: "/admin/login", label: "Admin Portal" },
+    { to: "/profile", label: "Citizen Profile" },
   ];
 
   return (
-    <>
-      <button
-        className="sidebar-mobile-toggle"
-        type="button"
-        onClick={() => setMenuOpen(!menuOpen)}
-        aria-label={menuOpen ? "Close navigation" : "Open navigation"}
-        aria-expanded={menuOpen}
-      >
-        {menuOpen ? "✕" : "☰"}
-      </button>
-
-      {menuOpen && (
-        <button
-          className="sidebar-overlay"
-          type="button"
-          aria-label="Close navigation menu"
-          onClick={closeMenu}
-        />
-      )}
-
-      <aside className={`navbar ${menuOpen ? "sidebar-open" : ""}`}>
+    <nav className="navbar">
+      <div className="navbar-container">
         <Link to="/" className="logo" onClick={closeMenu}>
-          <span className="logo-icon" aria-hidden="true">
-            🚧
-          </span>
-          <span className="logo-text">
-            Track My Street
-          </span>
+          <span className="logo-icon">🚧</span>
+          <span className="logo-text">Track My Street</span>
         </Link>
 
-        <div className="sidebar-section-label">
-          MAIN MENU
-        </div>
+        <button
+          className="navbar-toggle"
+          type="button"
+          onClick={() => setMenuOpen(!menuOpen)}
+          aria-label="Toggle navigation"
+          aria-expanded={menuOpen}
+        >
+          {menuOpen ? "✕" : "☰"}
+        </button>
 
-        <ul className="nav-links">
+        <ul className={`nav-links ${menuOpen ? "nav-open" : ""}`}>
           {navigationItems.map((item) => (
             <li key={item.to}>
               <NavLink
@@ -60,34 +42,16 @@ function Navbar() {
                 end={item.end}
                 onClick={closeMenu}
                 className={({ isActive }) =>
-                  `sidebar-link ${isActive ? "active" : ""}`
+                  `nav-link ${isActive ? "active" : ""}`
                 }
               >
-                <span className="sidebar-icon" aria-hidden="true">
-                  {item.icon}
-                </span>
-
-                <span>{item.label}</span>
+                {item.label}
               </NavLink>
             </li>
           ))}
         </ul>
-
-        <div className="sidebar-footer">
-          <div className="sidebar-footer-divider" />
-
-          <div className="sidebar-footer-text">
-            <span className="sidebar-footer-icon">🛣️</span>
-            <div>
-              <strong>Safer Roads,</strong>
-              <span>Better Communities</span>
-            </div>
-          </div>
-
-          <p>Track My Street © 2026</p>
-        </div>
-      </aside>
-    </>
+      </div>
+    </nav>
   );
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import Navbar from "../components/Navbar";
 import "../styles/reportDamage.css";
@@ -17,6 +17,11 @@ import {
 } from "react-icons/fa";
 
 import { API_ROOT, AI_BASE_URL } from "../config/api";
+import {
+  saveDraft,
+  getDraft,
+  deleteDraft,
+} from "../utils/offlineDrafts";
 
 const API_URL = API_ROOT;
 const AI_URL = AI_BASE_URL;
@@ -26,10 +31,6 @@ const DAMAGE_TYPES = [
   { value: "pothole", label: "Pothole" },
   { value: "crack", label: "Road crack" },
   { value: "waterlogging", label: "Waterlogging" },
-  { value: "broken_marking", label: "Broken road marking" },
-  { value: "road_erosion", label: "Road erosion" },
-  { value: "surface_damage", label: "Surface damage" },
-  { value: "other", label: "Other road damage" },
 ];
 
 function ReportDamage() {
@@ -50,6 +51,166 @@ function ReportDamage() {
   const [locationLoading, setLocationLoading] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+
+  const [isOnline, setIsOnline] = useState(navigator.onLine);
+  const [draftSaved, setDraftSaved] = useState(false);
+  const [restoringDraft, setRestoringDraft] = useState(false);
+  const [draftReady, setDraftReady] = useState(false);
+  const [draftMessage, setDraftMessage] = useState("");
+  const draftTimerRef = useRef(null);
+
+  // Restore a locally saved report when the citizen opens this page.
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+
+    window.addEventListener("online", handleOnline);
+    window.addEventListener("offline", handleOffline);
+
+    const restore = async () => {
+      setRestoringDraft(true);
+
+      try {
+        const draft = await getDraft();
+
+        if (draft) {
+          setDamageType(draft.damageType || "");
+          setLocation(draft.location || "");
+          setCoordinates(draft.coordinates || null);
+          setDescription(draft.description || "");
+
+          if (draft.image) {
+            const restoredImage =
+              draft.image instanceof File
+                ? draft.image
+                : new File(
+                    [draft.image],
+                    draft.imageName || "road-damage-image",
+                    { type: draft.imageType || draft.image.type || "image/jpeg" }
+                  );
+
+            setImage(restoredImage);
+          }
+
+          // AI results are deliberately not trusted after a page reload.
+          // The citizen must run the AI assessment again before submission.
+          setAiResult(null);
+          setSeverity("");
+          setDraftSaved(true);
+          setDraftMessage(
+            "A saved draft was restored. Please review it and run AI assessment again."
+          );
+        }
+      } catch (draftError) {
+        console.error("Could not restore offline draft:", draftError);
+        setDraftMessage("Unable to restore the saved draft on this device.");
+      } finally {
+        setRestoringDraft(false);
+        setDraftReady(true);
+      }
+    };
+
+    restore();
+
+    return () => {
+      window.removeEventListener("online", handleOnline);
+      window.removeEventListener("offline", handleOffline);
+
+      if (draftTimerRef.current) {
+        window.clearTimeout(draftTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleSaveDraft = async () => {
+    const hasContent =
+      Boolean(damageType) ||
+      Boolean(image) ||
+      Boolean(location.trim()) ||
+      Boolean(coordinates) ||
+      Boolean(description.trim());
+
+    if (!hasContent) {
+      setError("Add some report details before saving a draft.");
+      return;
+    }
+
+    try {
+      await saveDraft({
+        damageType,
+        image,
+        imageName: image?.name || "",
+        imageType: image?.type || "",
+        location,
+        coordinates,
+        description,
+        // Store the AI response for reference only. It must be rerun
+        // after restoring the draft before a complaint can be submitted.
+      });
+
+      setDraftSaved(true);
+      setDraftMessage(
+        "Draft saved on this device. It has not been submitted to the authorities."
+      );
+      setError("");
+    } catch (draftError) {
+      console.error("Could not save offline draft:", draftError);
+      setError(
+        "Could not save the draft. Your browser storage may be unavailable or full."
+      );
+    }
+  };
+
+  // Automatically save meaningful form changes to IndexedDB.
+  useEffect(() => {
+    if (!draftReady || restoringDraft || submitting || success) return undefined;
+
+    const hasContent =
+      Boolean(damageType) ||
+      Boolean(image) ||
+      Boolean(location.trim()) ||
+      Boolean(coordinates) ||
+      Boolean(description.trim());
+
+    if (!hasContent) return undefined;
+
+    draftTimerRef.current = window.setTimeout(async () => {
+      try {
+        await saveDraft({
+          damageType,
+          image,
+          imageName: image?.name || "",
+          imageType: image?.type || "",
+          location,
+          coordinates,
+          description,
+        });
+        setDraftSaved(true);
+        setDraftMessage(
+          "Your report is saved on this device as a draft, not submitted."
+        );
+      } catch (draftError) {
+        console.error("Automatic draft saving failed:", draftError);
+        setDraftMessage("Automatic draft saving failed. Please save manually.");
+      }
+    }, 500);
+
+    return () => {
+      if (draftTimerRef.current) {
+        window.clearTimeout(draftTimerRef.current);
+      }
+    };
+  }, [
+    draftReady,
+    restoringDraft,
+    submitting,
+    success,
+    damageType,
+    image,
+    location,
+    coordinates,
+    description,
+  ]);
 
   useEffect(() => {
     if (!image) {
@@ -335,6 +496,17 @@ function ReportDamage() {
         throw new Error(data.message || "Unable to submit the complaint.");
       }
 
+      // Remove the local draft only after the backend confirms success.
+      try {
+        await deleteDraft();
+        setDraftSaved(false);
+        setDraftMessage("");
+      } catch (draftCleanupError) {
+        // The server has already accepted the complaint. A local cleanup
+        // problem must not make the citizen think submission failed.
+        console.error("Complaint submitted, but local draft cleanup failed:", draftCleanupError);
+      }
+
       setSuccess("Your road damage report was submitted successfully.");
 
       window.setTimeout(() => {
@@ -413,6 +585,35 @@ function ReportDamage() {
               </p>
             </div>
           </header>
+
+          {!isOnline && (
+            <div className="rd-alert rd-alert-error" role="status">
+              <FaExclamationCircle />
+              <span>
+                You are offline. Your report can be saved on this device, but
+                AI assessment and final submission require an internet connection.
+              </span>
+            </div>
+          )}
+
+          {restoringDraft && (
+            <div className="rd-alert" role="status">
+              Restoring your saved report...
+            </div>
+          )}
+
+          {draftMessage && (
+            <div className="rd-alert rd-alert-success" role="status">
+              <FaCheckCircle />
+              <span>{draftMessage}</span>
+            </div>
+          )}
+
+          {draftSaved && (
+            <p className="rd-progress-label">
+              <FaCheckCircle /> Local draft available on this device
+            </p>
+          )}
 
           <div className="rd-layout">
             <section className="rd-main-card">
@@ -580,7 +781,7 @@ function ReportDamage() {
                       type="button"
                       className="rd-button rd-button-primary rd-ai-button"
                       onClick={handleDetectDamage}
-                      disabled={!image || detecting || submitting}
+                      disabled={!image || detecting || submitting || !isOnline}
                     >
                       {detecting ? (
                         <>
@@ -774,9 +975,17 @@ function ReportDamage() {
                     position and never enter moving traffic.
                   </p>
                   <button
+                    type="button"
+                    className="rd-button rd-button-secondary"
+                    onClick={handleSaveDraft}
+                    disabled={submitting || detecting || restoringDraft}
+                  >
+                    Save draft on this device
+                  </button>
+                  <button
                     type="submit"
                     className="rd-button rd-button-submit"
-                    disabled={submitting || detecting || !canSubmit}
+                    disabled={submitting || detecting || !canSubmit || !isOnline}
                   >
                     {submitting
                       ? "Submitting report..."
