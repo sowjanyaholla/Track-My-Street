@@ -3,6 +3,8 @@ const mongoose = require("mongoose");
 const fs = require("fs/promises");
 
 const Complaint = require("../models/Complaint");
+require("../models/Authority");
+
 const ComplaintHistory = require("../models/ComplaintHistory");
 const Notification = require("../models/Notification");
 
