@@ -1,11 +1,11 @@
 
 from pathlib import Path
-import gc
 import uuid
+import gc
 
 import cv2
-import torch
-from ultralytics import YOLO
+import numpy as np
+import onnxruntime as ort
 
 
 # =========================================================
@@ -14,7 +14,7 @@ from ultralytics import YOLO
 
 BASE_DIR = Path(__file__).resolve().parent
 
-MODEL_PATH = BASE_DIR / "models" / "best_backup.pt"
+MODEL_PATH = BASE_DIR / "models" / "best_backup.onnx"
 
 OUTPUT_DIR = BASE_DIR / "uploads" / "results"
 
@@ -23,18 +23,14 @@ OUTPUT_DIR = BASE_DIR / "uploads" / "results"
 # 2. DETECTION CONFIGURATION
 # =========================================================
 
+IMAGE_SIZE = 640
+
 CONFIDENCE_THRESHOLD = 0.20
 NMS_IOU_THRESHOLD = 0.55
 
-# Optimized for CPU inference on Render Free
-IMAGE_SIZE = 640
-
-# Avoid processing unnecessarily large images
 MAX_IMAGE_DIMENSION = 1280
-
 MAX_DETECTIONS = 30
 
-# Preserve your currently supported model class
 SUPPORTED_CLASS_IDS = {0}
 
 CLASS_NAMES = {
@@ -43,52 +39,48 @@ CLASS_NAMES = {
 
 
 # =========================================================
-# 3. CPU CONFIGURATION
+# 3. ONNX SESSION
 # =========================================================
 
-torch.set_num_threads(1)
-
-try:
-    torch.set_num_interop_threads(1)
-except RuntimeError:
-    pass
+session = None
 
 
-# =========================================================
-# 4. LOAD MODEL ONCE AT STARTUP
-# =========================================================
+def load_model():
 
-if not MODEL_PATH.is_file():
-    raise FileNotFoundError(
-        f"Model file not found: {MODEL_PATH}"
+    global session
+
+    if session is not None:
+        return session
+
+    if not MODEL_PATH.is_file():
+        raise FileNotFoundError(
+            f"ONNX model not found: {MODEL_PATH}"
+        )
+
+    print("Loading ONNX model:", MODEL_PATH.name)
+
+    options = ort.SessionOptions()
+
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    options.graph_optimization_level = (
+        ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
     )
 
-print(f"Loading AI model: {MODEL_PATH.name}")
-
-model = YOLO(str(MODEL_PATH))
-
-print("AI model loaded successfully.")
-print("Checkpoint classes:", model.names)
-print("Supported classes:", CLASS_NAMES)
-print("Inference size:", IMAGE_SIZE)
-print("Confidence threshold:", CONFIDENCE_THRESHOLD)
-print("Device: CPU")
-
-
-# =========================================================
-# 5. CLASS NAME
-# =========================================================
-
-def get_class_name(class_id):
-
-    return CLASS_NAMES.get(
-        int(class_id),
-        "unknown"
+    session = ort.InferenceSession(
+        str(MODEL_PATH),
+        sess_options=options,
+        providers=["CPUExecutionProvider"]
     )
 
+    print("ONNX model loaded successfully.")
+
+    return session
+
 
 # =========================================================
-# 6. IMAGE LOADING AND RESIZING
+# 4. IMAGE LOADING
 # =========================================================
 
 def load_image(image_path):
@@ -111,7 +103,6 @@ def load_image(image_path):
 
     largest_dimension = max(height, width)
 
-    # Resize only when image exceeds the configured limit
     if largest_dimension > MAX_IMAGE_DIMENSION:
 
         scale = MAX_IMAGE_DIMENSION / largest_dimension
@@ -129,7 +120,67 @@ def load_image(image_path):
 
 
 # =========================================================
-# 7. SEVERITY ESTIMATION
+# 5. LETTERBOX PREPROCESSING
+# =========================================================
+
+def preprocess_image(image):
+
+    height, width = image.shape[:2]
+
+    scale = min(
+        IMAGE_SIZE / width,
+        IMAGE_SIZE / height
+    )
+
+    new_width = int(round(width * scale))
+    new_height = int(round(height * scale))
+
+    resized = cv2.resize(
+        image,
+        (new_width, new_height),
+        interpolation=cv2.INTER_LINEAR
+    )
+
+    pad_x = (IMAGE_SIZE - new_width) / 2
+    pad_y = (IMAGE_SIZE - new_height) / 2
+
+    left = int(round(pad_x - 0.1))
+    right = int(round(pad_x + 0.1))
+    top = int(round(pad_y - 0.1))
+    bottom = int(round(pad_y + 0.1))
+
+    padded = cv2.copyMakeBorder(
+        resized,
+        top,
+        bottom,
+        left,
+        right,
+        cv2.BORDER_CONSTANT,
+        value=(114, 114, 114)
+    )
+
+    rgb = cv2.cvtColor(
+        padded,
+        cv2.COLOR_BGR2RGB
+    )
+
+    tensor = rgb.astype(np.float32) / 255.0
+
+    tensor = np.transpose(
+        tensor,
+        (2, 0, 1)
+    )
+
+    tensor = np.expand_dims(
+        tensor,
+        axis=0
+    )
+
+    return tensor, scale, left, top
+
+
+# =========================================================
+# 6. SEVERITY ESTIMATION
 # =========================================================
 
 def estimate_severity(
@@ -150,14 +201,9 @@ def estimate_severity(
 
     for detection in detections:
 
-        x1 = detection["x1"]
-        y1 = detection["y1"]
-        x2 = detection["x2"]
-        y2 = detection["y2"]
-
         box_area = (
-            max(0, x2 - x1)
-            * max(0, y2 - y1)
+            max(0, detection["x2"] - detection["x1"])
+            * max(0, detection["y2"] - detection["y1"])
         )
 
         total_damage_area += box_area
@@ -165,10 +211,6 @@ def estimate_severity(
     damage_percentage = (
         total_damage_area / image_area
     ) * 100
-
-    # Preliminary image-area estimate only.
-    # Detection confidence is NOT damage severity.
-    # This is not a physically calibrated road safety assessment.
 
     if damage_percentage < 2:
         return "Low"
@@ -183,7 +225,7 @@ def estimate_severity(
 
 
 # =========================================================
-# 8. DRAW DETECTION BOXES
+# 7. DRAW DETECTIONS
 # =========================================================
 
 def draw_detections(image, detections):
@@ -197,12 +239,9 @@ def draw_detections(image, detections):
         x2 = detection["x2"]
         y2 = detection["y2"]
 
-        class_name = detection["class_name"]
-        confidence = detection["confidence"]
-
         label = (
-            f"{class_name}: "
-            f"{confidence * 100:.1f}%"
+            f"{detection['class_name']}: "
+            f"{detection['confidence'] * 100:.1f}%"
         )
 
         cv2.rectangle(
@@ -213,12 +252,10 @@ def draw_detections(image, detections):
             2
         )
 
-        text_y = max(y1 - 10, 20)
-
         cv2.putText(
             annotated,
             label,
-            (x1, text_y),
+            (x1, max(y1 - 10, 20)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
             (0, 255, 0),
@@ -230,12 +267,154 @@ def draw_detections(image, detections):
 
 
 # =========================================================
+# 8. YOLO ONNX OUTPUT PROCESSING
+# =========================================================
+
+def process_predictions(
+    output,
+    image_width,
+    image_height,
+    scale,
+    pad_x,
+    pad_y
+):
+
+    predictions = np.asarray(output)
+
+    # Expected standard YOLO detection output:
+    # [1, 5, 8400] or [1, 8400, 5]
+    if predictions.ndim == 3:
+        predictions = predictions[0]
+
+    if predictions.ndim != 2:
+        raise ValueError(
+            f"Unexpected ONNX output shape: {predictions.shape}"
+        )
+
+    if (
+        predictions.shape[0] <= 256
+        and predictions.shape[1] > predictions.shape[0]
+    ):
+        predictions = predictions.T
+
+    if predictions.shape[1] < 5:
+        raise ValueError(
+            f"Unexpected prediction columns: {predictions.shape}"
+        )
+
+    boxes = []
+    confidences = []
+    class_ids = []
+
+    for prediction in predictions:
+
+        scores = prediction[4:]
+
+        class_id = int(np.argmax(scores))
+        confidence = float(scores[class_id])
+
+        if class_id not in SUPPORTED_CLASS_IDS:
+            continue
+
+        if confidence < CONFIDENCE_THRESHOLD:
+            continue
+
+        center_x, center_y, box_width, box_height = (
+            prediction[:4]
+        )
+
+        x1 = (
+            center_x - box_width / 2 - pad_x
+        ) / scale
+
+        y1 = (
+            center_y - box_height / 2 - pad_y
+        ) / scale
+
+        x2 = (
+            center_x + box_width / 2 - pad_x
+        ) / scale
+
+        y2 = (
+            center_y + box_height / 2 - pad_y
+        ) / scale
+
+        x1 = int(np.clip(x1, 0, image_width - 1))
+        y1 = int(np.clip(y1, 0, image_height - 1))
+        x2 = int(np.clip(x2, 0, image_width - 1))
+        y2 = int(np.clip(y2, 0, image_height - 1))
+
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        boxes.append([
+            x1,
+            y1,
+            x2 - x1,
+            y2 - y1
+        ])
+
+        confidences.append(confidence)
+        class_ids.append(class_id)
+
+    if not boxes:
+        return []
+
+    indices = cv2.dnn.NMSBoxes(
+        boxes,
+        confidences,
+        CONFIDENCE_THRESHOLD,
+        NMS_IOU_THRESHOLD
+    )
+
+    if len(indices) == 0:
+        return []
+
+    indices = np.asarray(indices).flatten()
+
+    detections = []
+
+    for index in indices[:MAX_DETECTIONS]:
+
+        x, y, width, height = boxes[index]
+
+        detections.append({
+
+            "class_id": class_ids[index],
+
+            "class_name": CLASS_NAMES[class_ids[index]],
+
+            "confidence": round(
+                confidences[index],
+                4
+            ),
+
+            "x1": x,
+            "y1": y,
+            "x2": x + width,
+            "y2": y + height,
+
+            "bbox": [
+                x,
+                y,
+                x + width,
+                y + height
+            ]
+        })
+
+    detections.sort(
+        key=lambda item: item["confidence"],
+        reverse=True
+    )
+
+    return detections
+
+
+# =========================================================
 # 9. MAIN DETECTION FUNCTION
 # =========================================================
 
 def detect_potholes(image_path, output_dir=None):
-
-    image_path = Path(image_path)
 
     if output_dir is None:
         output_dir = OUTPUT_DIR
@@ -247,10 +426,6 @@ def detect_potholes(image_path, output_dir=None):
         exist_ok=True
     )
 
-    # -----------------------------------------------------
-    # STEP 1: READ IMAGE
-    # -----------------------------------------------------
-
     image = load_image(image_path)
 
     image_height, image_width = image.shape[:2]
@@ -260,129 +435,38 @@ def detect_potholes(image_path, output_dir=None):
         f"{image_width}x{image_height}"
     )
 
-    # -----------------------------------------------------
-    # STEP 2: YOLO INFERENCE
-    # -----------------------------------------------------
+    model_session = load_model()
 
-    results = model.predict(
-        source=image,
-        imgsz=IMAGE_SIZE,
-        device="cpu",
-        half=False,
-        conf=CONFIDENCE_THRESHOLD,
-        iou=NMS_IOU_THRESHOLD,
-        max_det=MAX_DETECTIONS,
-        augment=False,
-        verbose=False,
-        save=False,
-        stream=False
+    input_tensor, scale, pad_x, pad_y = (
+        preprocess_image(image)
     )
 
-    detections = []
+    input_name = model_session.get_inputs()[0].name
 
-    try:
-
-        for result in results:
-
-            if result.boxes is None:
-                continue
-
-            for box in result.boxes:
-
-                class_id = int(
-                    box.cls[0].item()
-                )
-
-                if class_id not in SUPPORTED_CLASS_IDS:
-                    continue
-
-                class_name = get_class_name(class_id)
-
-                confidence = float(
-                    box.conf[0].item()
-                )
-
-                coordinates = box.xyxy[0].tolist()
-
-                x1, y1, x2, y2 = [
-                    int(round(value))
-                    for value in coordinates
-                ]
-
-                x1 = max(
-                    0,
-                    min(x1, image_width - 1)
-                )
-
-                y1 = max(
-                    0,
-                    min(y1, image_height - 1)
-                )
-
-                x2 = max(
-                    0,
-                    min(x2, image_width - 1)
-                )
-
-                y2 = max(
-                    0,
-                    min(y2, image_height - 1)
-                )
-
-                if x2 <= x1 or y2 <= y1:
-                    continue
-
-                detections.append({
-
-                    "class_id": class_id,
-
-                    "class_name": class_name,
-
-                    "confidence": round(
-                        confidence,
-                        4
-                    ),
-
-                    "x1": x1,
-                    "y1": y1,
-                    "x2": x2,
-                    "y2": y2,
-
-                    "bbox": [
-                        x1,
-                        y1,
-                        x2,
-                        y2
-                    ]
-                })
-
-    finally:
-
-        del results
-        gc.collect()
-
-    # -----------------------------------------------------
-    # STEP 3: SORT DETECTIONS
-    # -----------------------------------------------------
-
-    detections.sort(
-        key=lambda item: item["confidence"],
-        reverse=True
+    outputs = model_session.run(
+        None,
+        {input_name: input_tensor}
     )
 
-    # -----------------------------------------------------
-    # STEP 4: ESTIMATE SEVERITY
-    # -----------------------------------------------------
+    detections = process_predictions(
+        outputs[0],
+        image_width,
+        image_height,
+        scale,
+        pad_x,
+        pad_y
+    )
+
+    del outputs
+    del input_tensor
+
+    gc.collect()
 
     estimated_severity = estimate_severity(
         detections,
         image_width,
         image_height
     )
-
-    # -----------------------------------------------------
-    # STEP 5: GENERATE ANNOTATED IMAGE
-    # -----------------------------------------------------
 
     annotated_image = draw_detections(
         image,
@@ -411,35 +495,9 @@ def detect_potholes(image_path, output_dir=None):
 
     gc.collect()
 
-    # -----------------------------------------------------
-    # STEP 6: LOG RESULTS
-    # -----------------------------------------------------
-
-    print("\nDETECTION COMPLETED")
-
-    print(
-        "Total detections:",
-        len(detections)
-    )
-
-    print(
-        "Estimated severity:",
-        estimated_severity
-    )
-
-    for index, detection in enumerate(
-        detections,
-        1
-    ):
-
-        print(
-            f"{index}. {detection['class_name']} "
-            f"({detection['confidence'] * 100:.2f}%)"
-        )
-
-    # -----------------------------------------------------
-    # STEP 7: RETURN API RESULT
-    # -----------------------------------------------------
+    print("DETECTION COMPLETED")
+    print("Total detections:", len(detections))
+    print("Estimated severity:", estimated_severity)
 
     return {
 
