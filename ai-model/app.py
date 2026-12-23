@@ -20,7 +20,26 @@ UPLOAD_FOLDER.mkdir(parents=True, exist_ok=True)
 RESULT_FOLDER.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__)
-CORS(app)
+
+# Allow the deployed frontend and local development.
+ALLOWED_ORIGINS = [
+    "https://trackmystreet.onrender.com",
+    "https://track-my-street-front.onrender.com",
+    "http://localhost:5173",
+    "http://localhost:5174",
+]
+
+CORS(
+    app,
+    resources={
+        r"/*": {
+            "origins": ALLOWED_ORIGINS,
+            "methods": ["GET", "POST", "OPTIONS"],
+            "allow_headers": ["Content-Type", "Authorization"],
+        }
+    },
+)
+
 app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
 
 
@@ -47,8 +66,12 @@ def health():
     })
 
 
-@app.route("/detect", methods=["POST"])
+@app.route("/detect", methods=["POST", "OPTIONS"])
 def detect():
+
+    if request.method == "OPTIONS":
+        return "", 204
+
     if "image" not in request.files:
         return jsonify({
             "success": False,
@@ -83,10 +106,8 @@ def detect():
 
         severity = result.get("estimated_severity")
 
-        print("FINAL AI RESULT:", result)
-        print("ESTIMATED SEVERITY:", severity)
-
         annotated_path = result.get("annotated_image")
+
         annotated_filename = (
             Path(annotated_path).name if annotated_path else None
         )
@@ -103,18 +124,20 @@ def detect():
             ),
         }
 
+        app.logger.info("AI detection completed: %s", response_result)
+
         return jsonify({
             "success": True,
             "message": "Road damage detection completed.",
             "result": response_result,
         }), 200
 
-    except Exception as error:
+    except Exception:
         app.logger.exception("Road damage detection failed")
 
         return jsonify({
             "success": False,
-            "error": str(error),
+            "error": "Road damage detection failed. Check AI service logs.",
         }), 500
 
 
